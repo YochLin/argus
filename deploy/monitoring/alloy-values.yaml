@@ -1,0 +1,83 @@
+# Alloy: reads every pod's stdout through the Kubernetes API and pushes it to Loki.
+#
+#   helm repo add grafana https://grafana.github.io/helm-charts
+#   helm upgrade --install alloy grafana/alloy --version 1.16.0 \
+#     -n monitoring -f deploy/monitoring/alloy-values.yaml
+#
+# It tails through the API (loki.source.kubernetes) rather than mounting /var/log/pods,
+# so the pod needs no hostPath. That also works for argus, which runs with hostNetwork.
+
+# The chart ships ServiceMonitor CRDs; nothing here runs the Prometheus operator.
+crds:
+  create: false
+
+controller:
+  # One Deployment, not the chart's DaemonSet: there is one node, and a DaemonSet would
+  # need a per-node field selector to stop several Alloys from tailing every pod.
+  # ponytail: switch back to daemonset + a spec.nodeName selector if a second node is added.
+  type: deployment
+  replicas: 1
+
+alloy:
+  resources:
+    requests:
+      cpu: 25m
+      memory: 64Mi
+    limits:
+      memory: 256Mi
+  configMap:
+    content: |
+      discovery.kubernetes "pods" {
+        role = "pod"
+      }
+
+      // These become the stream labels in Loki: keep them few and low-cardinality.
+      discovery.relabel "pods" {
+        targets = discovery.kubernetes.pods.targets
+
+        rule {
+          source_labels = ["__meta_kubernetes_namespace"]
+          target_label  = "namespace"
+        }
+        rule {
+          source_labels = ["__meta_kubernetes_pod_name"]
+          target_label  = "pod"
+        }
+        rule {
+          source_labels = ["__meta_kubernetes_pod_container_name"]
+          target_label  = "container"
+        }
+        rule {
+          source_labels = ["__meta_kubernetes_pod_label_app"]
+          target_label  = "app"
+        }
+      }
+
+      loki.source.kubernetes "pods" {
+        targets    = discovery.relabel.pods.output
+        forward_to = [loki.process.argus.receiver]
+      }
+
+      // argus logs through slog's text handler (time=... level=INFO msg="..."), which is
+      // logfmt. Lifting level into a label makes {app="argus", level="ERROR"} a query.
+      // Scoped to argus: other pods' lines are not logfmt.
+      loki.process "argus" {
+        forward_to = [loki.write.default.receiver]
+
+        stage.match {
+          selector = "{app=\"argus\"}"
+
+          stage.logfmt {
+            mapping = { level = "" }
+          }
+          stage.labels {
+            values = { level = "" }
+          }
+        }
+      }
+
+      loki.write "default" {
+        endpoint {
+          url = "http://loki.monitoring.svc.cluster.local:3100/loki/api/v1/push"
+        }
+      }
