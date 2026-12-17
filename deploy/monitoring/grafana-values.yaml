@@ -21,6 +21,21 @@
 # none is committed here:
 #
 #   kubectl -n monitoring get secret grafana -o jsonpath='{.data.admin-password}' | base64 -d
+#
+# Dashboards are code: deploy/monitoring/dashboards/*.json go into one ConfigMap, which
+# the chart mounts and the provider below loads. The ConfigMap has to exist BEFORE the
+# helm upgrade that first references it, or the pod waits forever for the volume.
+# (From the directory the files were scp'd to, ~/monitoring on the VPS.)
+#
+#   kubectl create configmap argus-dashboards -n monitoring --from-file=dashboards/ \
+#     --dry-run=client -o yaml | kubectl apply -f -
+#
+# After that, editing a dashboard needs only that same command, no helm upgrade and no
+# restart: the provider rescans its directory (measured: about a minute until the new
+# version shows, same pod, no restart). To change one, edit it in the UI, then
+# Export -> Export as JSON (leave "export for sharing externally" OFF: the datasource uid
+# is already pinned to `loki`) and save it over the file here. A provisioned dashboard
+# cannot be saved from the UI, which is the point: the file is the source of truth.
 
 persistence:
   # Without it a restart loses every dashboard built in the UI (the datasource below is
@@ -41,6 +56,25 @@ resources:
     memory: 128Mi
   limits:
     memory: 512Mi
+
+# Where dashboards come from. `dashboardsConfigMaps` mounts the ConfigMap at
+# /var/lib/grafana/dashboards/<provider name>, which is the path the provider reads.
+dashboardProviders:
+  dashboardproviders.yaml:
+    apiVersion: 1
+    providers:
+      - name: default
+        orgId: 1
+        folder: Argus
+        type: file
+        # Refuse to delete one from the UI; removing a file removes it from Grafana.
+        disableDeletion: true
+        updateIntervalSeconds: 30
+        options:
+          path: /var/lib/grafana/dashboards/default
+
+dashboardsConfigMaps:
+  default: argus-dashboards
 
 datasources:
   datasources.yaml:
