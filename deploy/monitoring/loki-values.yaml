@@ -1,0 +1,88 @@
+# Loki for the single k3s node: one binary, chunks and index on a local-path PVC.
+# Part of the log stack with alloy-values.yaml (collector) and grafana-values.yaml (UI).
+#
+# The VPS has no checkout of this repo, so copy the directory over first (from the repo
+# root) and install from there:
+#
+#   scp -r deploy/monitoring hostinger:~/monitoring
+#   ssh hostinger
+#   helm repo add grafana https://grafana.github.io/helm-charts
+#   helm upgrade --install loki grafana/loki --version 7.7.0 \
+#     -n monitoring --create-namespace -f ~/monitoring/loki-values.yaml
+#
+# Install order: loki, then alloy, then grafana (both of the others point at Loki).
+# Not wired into deploy-k3s.yml: the CD only applies deploy/k8s, so a change here is
+# applied by hand with the same command.
+#
+# The chart's default is SimpleScalable, which REQUIRES object storage, so everything
+# that makes this a single-node install is spelled out below rather than inherited.
+deploymentMode: SingleBinary
+
+loki:
+  # One tenant. With the default (true) every push and query needs an X-Scope-OrgID header.
+  auth_enabled: false
+  commonConfig:
+    # The default of 3 waits for replicas that never exist.
+    replication_factor: 1
+  storage:
+    type: filesystem
+  # The chart has no default schema; tsdb + v13 is what Loki 3 expects.
+  schemaConfig:
+    configs:
+      - from: "2024-04-01"
+        store: tsdb
+        object_store: filesystem
+        schema: v13
+        index:
+          prefix: loki_index_
+          period: 24h
+  limits_config:
+    # argus writes tens of KB a day, so a month costs nothing. The file log it replaces keeps 7 days.
+    retention_period: 720h
+  compactor:
+    retention_enabled: true
+    delete_request_store: filesystem
+
+singleBinary:
+  # 0 by default, i.e. nothing runs until this is set.
+  replicas: 1
+  persistence:
+    size: 2Gi
+    # The chart default deletes the PVC (and the logs) on `helm uninstall`; kept as is.
+  resources:
+    requests:
+      cpu: 50m
+      memory: 256Mi
+    # A limit, unlike argus's own manifest: if something has to be OOM-killed on this node
+    # it should be the log store, not the bot.
+    limits:
+      memory: 1Gi
+
+# The chart's default is 3 of each of these, and it refuses to render a single binary
+# next to them. (The distributed targets already default to 0.)
+backend:
+  replicas: 0
+read:
+  replicas: 0
+write:
+  replicas: 0
+
+# A second container in the pod that loads alert rules from ConfigMaps for Loki's ruler.
+# Nothing here writes rules (alerts stay in argus, on Telegram).
+sidecar:
+  rules:
+    enabled: false
+
+# Off by default or pointless on one node. The two caches are memcached pods sized for
+# a cluster (the chart asks for several GB each); the gateway is an nginx in front of a
+# multi-component Loki, so Grafana and Alloy talk to the `loki` Service directly.
+gateway:
+  enabled: false
+chunksCache:
+  enabled: false
+resultsCache:
+  enabled: false
+lokiCanary:
+  enabled: false
+test:
+  enabled: false
